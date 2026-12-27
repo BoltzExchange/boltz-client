@@ -22,6 +22,7 @@ const pongWait = 5 * time.Second
 const readBufferSize = 1024 * 1024 // 1MB
 const updatesChannelBuffer = 50
 
+var errClosed = errors.New("websocket is closed")
 var errResubscribe = errors.New("failed to subscribe to existing swaps")
 
 type SwapUpdate struct {
@@ -79,7 +80,7 @@ func (boltz *Api) NewWebsocket() *Websocket {
 
 func (boltz *Websocket) Connect() error {
 	if boltz.closed {
-		return errors.New("websocket is closed")
+		return errClosed
 	}
 	wsUrl, err := url.Parse(boltz.apiUrl)
 	if err != nil {
@@ -154,15 +155,7 @@ func (boltz *Websocket) Connect() error {
 			}
 		}
 		pingTicker.Stop()
-		for {
-			logger.Errorf("lost connection to boltz ws, reconnecting in %s", boltz.reconnectInterval)
-			time.Sleep(boltz.reconnectInterval)
-			err := boltz.Connect()
-			// if only the subscription failed, the new connection reconnects by itself
-			if err == nil || errors.Is(err, errResubscribe) {
-				return
-			}
-		}
+		boltz.reconnectLoop()
 	}()
 
 	boltz.swapIdsLock.Lock()
@@ -181,6 +174,21 @@ func (boltz *Websocket) Connect() error {
 	}
 
 	return nil
+}
+
+func (boltz *Websocket) reconnectLoop() {
+	for {
+		logger.Errorf("lost connection to boltz ws, reconnecting in %s", boltz.reconnectInterval)
+		time.Sleep(boltz.reconnectInterval)
+		if boltz.Connected() {
+			return
+		}
+		err := boltz.Connect()
+		// if only the subscription failed, the new connection reconnects by itself
+		if err == nil || errors.Is(err, errResubscribe) || errors.Is(err, errClosed) {
+			return
+		}
+	}
 }
 
 func (boltz *Websocket) handleTextMessage(data []byte) error {
@@ -351,7 +359,12 @@ func (boltz *Websocket) Reconnect() error {
 	if err := boltz.close(); err != nil {
 		logger.Warnf("could not close boltz ws: %v", err)
 	}
-	return boltz.Connect()
+	err := boltz.Connect()
+	if err != nil && !errors.Is(err, errResubscribe) && !errors.Is(err, errClosed) {
+		// the old connection is gone and there is no new one that could reconnect
+		go boltz.reconnectLoop()
+	}
+	return err
 }
 
 // dropConn returns false if `conn` is not the current connection

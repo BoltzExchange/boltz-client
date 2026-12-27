@@ -23,6 +23,7 @@ type wsServer struct {
 	conns       []*websocket.Conn
 	answerDelay time.Duration
 	silent      bool
+	refuse      bool
 }
 
 func newWsServer(t *testing.T) *wsServer {
@@ -33,6 +34,13 @@ func newWsServer(t *testing.T) *wsServer {
 }
 
 func (server *wsServer) handle(w http.ResponseWriter, r *http.Request) {
+	server.lock.Lock()
+	refuse := server.refuse
+	server.lock.Unlock()
+	if refuse {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -95,6 +103,12 @@ func (server *wsServer) setSilent(silent bool) {
 	server.lock.Lock()
 	defer server.lock.Unlock()
 	server.silent = silent
+}
+
+func (server *wsServer) setRefuse(refuse bool) {
+	server.lock.Lock()
+	defer server.lock.Unlock()
+	server.refuse = refuse
 }
 
 func setupLocalWs(t *testing.T) (*wsServer, *Websocket) {
@@ -206,6 +220,39 @@ func TestWebsocketReconnectsAfterFailedSubscribe(t *testing.T) {
 	server.setSilent(false)
 	require.Equal(t, "swapId", requireUpdate(t, ws))
 	require.NoError(t, ws.Close())
+}
+
+func TestWebsocketReconnectsAfterFailedDial(t *testing.T) {
+	server, ws := setupLocalWs(t)
+
+	require.NoError(t, ws.Subscribe([]string{"swapId"}))
+	require.Equal(t, "swapId", requireUpdate(t, ws))
+
+	server.setSilent(true)
+	server.setRefuse(true)
+	require.ErrorContains(t, ws.Subscribe([]string{"anotherSwapId"}), "could not connect")
+
+	time.Sleep(2 * ws.reconnectInterval)
+	server.setSilent(false)
+	server.setRefuse(false)
+	require.Equal(t, "swapId", requireUpdate(t, ws))
+	require.NoError(t, ws.Close())
+}
+
+func TestWebsocketStopsReconnectingWhenClosed(t *testing.T) {
+	_, ws := setupLocalWs(t)
+	require.NoError(t, ws.Close())
+
+	done := make(chan struct{})
+	go func() {
+		ws.reconnectLoop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		require.Fail(t, "still reconnecting")
+	}
 }
 
 func TestWebsocketKeepsReplacementConnection(t *testing.T) {
