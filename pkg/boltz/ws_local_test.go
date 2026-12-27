@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ type wsServer struct {
 	lock        sync.Mutex
 	conns       []*websocket.Conn
 	answerDelay time.Duration
+	silent      bool
 }
 
 func newWsServer(t *testing.T) *wsServer {
@@ -52,10 +54,18 @@ func (server *wsServer) handle(w http.ResponseWriter, r *http.Request) {
 		server.lock.Lock()
 		delay := server.answerDelay
 		server.answerDelay = 0
+		silent := server.silent
 		server.lock.Unlock()
+		if silent {
+			continue
+		}
 		time.Sleep(delay)
 
-		if err := conn.WriteJSON(map[string]any{"event": "subscribe", "channel": "swap.update"}); err != nil {
+		if err := conn.WriteJSON(map[string]any{
+			"event":   "subscribe",
+			"channel": "swap.update",
+			"args":    request.Args,
+		}); err != nil {
 			return
 		}
 		for _, id := range request.Args {
@@ -79,6 +89,12 @@ func (server *wsServer) disconnect(answerDelay time.Duration) {
 		_ = conn.Close()
 	}
 	server.conns = nil
+}
+
+func (server *wsServer) setSilent(silent bool) {
+	server.lock.Lock()
+	defer server.lock.Unlock()
+	server.silent = silent
 }
 
 func setupLocalWs(t *testing.T) (*wsServer, *Websocket) {
@@ -154,5 +170,62 @@ func TestWebsocketConcurrentSubscribe(t *testing.T) {
 	}
 	require.Len(t, ids, count)
 	require.Same(t, conn, ws.conn, "subscribe should not reconnect")
+	require.NoError(t, ws.Close())
+}
+
+func TestWebsocketAnswerOfAnotherSubscribe(t *testing.T) {
+	server, ws := setupLocalWs(t)
+	require.NoError(t, ws.Connect())
+	server.setSilent(true)
+
+	result := make(chan error, 1)
+	go func() { result <- ws.subscribe([]string{"swapId"}) }()
+
+	late := []byte(`{"event":"subscribe","channel":"swap.update","args":["anotherSwapId"]}`)
+	for {
+		select {
+		case err := <-result:
+			require.ErrorContains(t, err, "no answer")
+			require.NoError(t, ws.Close())
+			return
+		case <-time.After(10 * time.Millisecond):
+			require.NoError(t, ws.handleTextMessage(late))
+		}
+	}
+}
+
+func TestWebsocketReconnectsAfterFailedSubscribe(t *testing.T) {
+	server, ws := setupLocalWs(t)
+
+	require.NoError(t, ws.Subscribe([]string{"swapId"}))
+	require.Equal(t, "swapId", requireUpdate(t, ws))
+
+	server.setSilent(true)
+	require.Error(t, ws.Subscribe([]string{"anotherSwapId"}))
+
+	server.setSilent(false)
+	require.Equal(t, "swapId", requireUpdate(t, ws))
+	require.NoError(t, ws.Close())
+}
+
+func TestWebsocketKeepsReplacementConnection(t *testing.T) {
+	server, ws := setupLocalWs(t)
+	server.setSilent(true)
+	ws.swapIds = []string{"swapId"}
+
+	result := make(chan error, 1)
+	go func() { result <- ws.Connect() }()
+	require.Eventually(t, ws.Connected, time.Second, time.Millisecond)
+
+	replacement, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	require.NoError(t, err)
+	ws.setConn(replacement)
+
+	require.ErrorIs(t, <-result, errResubscribe)
+	time.Sleep(2 * ws.reconnectInterval)
+	ws.connLock.RLock()
+	require.Same(t, replacement, ws.conn)
+	ws.connLock.RUnlock()
+	require.NoError(t, ws.writeJson(map[string]any{}))
 	require.NoError(t, ws.Close())
 }
