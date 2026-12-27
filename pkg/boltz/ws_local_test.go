@@ -37,7 +37,7 @@ func (server *wsServer) handle(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	server.lock.Lock()
 	server.conns = append(server.conns, conn)
