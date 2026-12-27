@@ -16,6 +16,7 @@ import (
 )
 
 const reconnectInterval = 15 * time.Second
+const subscribeTimeout = 5 * time.Second
 const pingInterval = 30 * time.Second
 const pongWait = 5 * time.Second
 const readBufferSize = 1024 * 1024 // 1MB
@@ -32,6 +33,7 @@ type Websocket struct {
 
 	apiUrl            string
 	subscriptions     chan bool
+	subscribeLock     sync.Mutex
 	conn              *websocket.Conn
 	connLock          sync.RWMutex
 	closed            bool
@@ -39,6 +41,7 @@ type Websocket struct {
 	swapIds           []string
 	swapIdsLock       sync.Mutex
 	reconnectInterval time.Duration
+	subscribeTimeout  time.Duration
 }
 
 type wsResponse struct {
@@ -59,10 +62,11 @@ func (boltz *Api) NewWebsocket() *Websocket {
 
 	return &Websocket{
 		apiUrl:            boltz.URL,
-		subscriptions:     make(chan bool),
+		subscriptions:     make(chan bool, 1),
 		dialer:            &dialer,
 		Updates:           make(chan SwapUpdate, updatesChannelBuffer),
 		reconnectInterval: reconnectInterval,
+		subscribeTimeout:  subscribeTimeout,
 	}
 }
 
@@ -161,6 +165,10 @@ func (boltz *Websocket) Connect() error {
 
 	if len(swapIds) > 0 {
 		if err := boltz.subscribe(swapIds); err != nil {
+			// the caller connects again, so this connection must not be left open
+			if closeErr := boltz.close(); closeErr != nil {
+				logger.Warnf("could not close boltz ws: %v", closeErr)
+			}
 			return fmt.Errorf("failed to subscribe to existing swaps: %w", err)
 		}
 	}
@@ -194,7 +202,11 @@ func (boltz *Websocket) handleTextMessage(data []byte) error {
 			logger.Warnf("unknown update channel: %s", response.Channel)
 		}
 	case "subscribe":
-		boltz.subscriptions <- true
+		// never block here, nobody reads the answer after `subscribe` timed out
+		select {
+		case boltz.subscriptions <- true:
+		default:
+		}
 	default:
 		logger.Warnf("unknown ws event: %s", response.Event)
 	}
@@ -218,6 +230,14 @@ func (boltz *Websocket) subscribe(swapIds []string) error {
 	if len(swapIds) == 0 {
 		return nil
 	}
+	// answers can't be told apart, so only wait for one at a time
+	boltz.subscribeLock.Lock()
+	defer boltz.subscribeLock.Unlock()
+	// drop an answer that arrived after an earlier `subscribe` timed out
+	select {
+	case <-boltz.subscriptions:
+	default:
+	}
 	if err := boltz.writeJson(map[string]any{
 		"op":      "subscribe",
 		"channel": "swap.update",
@@ -228,7 +248,7 @@ func (boltz *Websocket) subscribe(swapIds []string) error {
 	select {
 	case <-boltz.subscriptions:
 		return nil
-	case <-time.After(5 * time.Second):
+	case <-time.After(boltz.subscribeTimeout):
 		return errors.New("no answer from boltz")
 	}
 }
